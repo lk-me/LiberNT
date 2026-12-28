@@ -12,3 +12,13 @@ host_c_test(NAME gdi32.long_text SOURCE t_long_text.c COMPONENT user32
     SOURCES ${UNISCRIBE_DIR}/usp10.c ${UNISCRIBE_DIR}/bidi.c ${UNISCRIBE_DIR}/bracket.c ${UNISCRIBE_DIR}/direction.c
     DEFINES _WINSOCK2API_ WINE_NO_TRACE_MSGS WINE_NO_DEBUG_MSGS malloc=TestMalloc calloc=TestCalloc realloc=TestRealloc
     OPTIONS -fsanitize-coverage=trace-pc -ftrivial-auto-var-init=pattern)
+
+host_extract(${CMAKE_CURRENT_BINARY_DIR}/set_dibits_code.h
+    SOURCE ${REACTOS_HOST_SOURCE_ROOT}/subsystems/win/win32k/gdi/gdi32/objects/bitmap.c
+    FUNCTIONS SetDIBitsToDevice)
+add_executable(gdi32_set_dibits_const_bmi
+    t_set_dibits_const_bmi.c
+    ${CMAKE_CURRENT_BINARY_DIR}/set_dibits_code.h)
+target_include_directories(gdi32_set_dibits_const_bmi PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+target_compile_options(gdi32_set_dibits_const_bmi PRIVATE -std=gnu11 -g -Wall -Wextra -Werror -Wno-sign-compare)
+add_test(NAME gdi32.set_dibits_const_bmi COMMAND gdi32_set_dibits_const_bmi)

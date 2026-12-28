@@ -954,6 +954,25 @@ SetDIBitsToDevice(
                cjBits, pConvertedInfo->bmiHeader.biSizeImage);
         if (pConvertedInfo->bmiHeader.biCompression == BI_RGB)
         {
+            if (pConvertedInfo == lpbmi)
+            {
+                PBITMAPINFO pCopy;
+                if (ConvertedInfoSize < sizeof(BITMAPINFOHEADER))
+                {
+                    SetLastError(ERROR_INVALID_PARAMETER);
+                    LinesCopied = 0;
+                    goto Exit;
+                }
+                pCopy = RtlAllocateHeap(RtlGetProcessHeap(), 0, ConvertedInfoSize);
+                if (!pCopy)
+                {
+                    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+                    LinesCopied = 0;
+                    goto Exit;
+                }
+                RtlCopyMemory(pCopy, pConvertedInfo, ConvertedInfoSize);
+                pConvertedInfo = pCopy;
+            }
             pConvertedInfo->bmiHeader.biSizeImage = cjBits;
         }
     }

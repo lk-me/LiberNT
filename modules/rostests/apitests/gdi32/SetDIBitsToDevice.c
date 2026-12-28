@@ -758,6 +758,46 @@ Test_SetDIBitsToDevice_Origin(void)
     DeleteDC(hdc);
 }
 
+static void
+Test_SetDIBitsToDevice_ReadOnlyBmi(void)
+{
+    PBITMAPINFO pbmi;
+    ULONG aulBits[4] = { 0x11223344, 0x55667788, 0x99AABBCC, 0xDDEEFF00 };
+    DWORD dwOldProtect = 0;
+    INT ret;
+
+    pbmi = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    ok(pbmi != NULL, "VirtualAlloc failed\n");
+    if (!pbmi)
+        return;
+
+    pbmi->bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    pbmi->bmiHeader.biWidth = 2;
+    pbmi->bmiHeader.biHeight = -2;
+    pbmi->bmiHeader.biPlanes = 1;
+    pbmi->bmiHeader.biBitCount = 32;
+    pbmi->bmiHeader.biCompression = BI_RGB;
+    pbmi->bmiHeader.biSizeImage = 0;
+
+    ok(VirtualProtect(pbmi, 4096, PAGE_READONLY, &dwOldProtect), "VirtualProtect failed\n");
+
+    memset(gpDIB32, 0, sizeof(*gpDIB32));
+    SetLastError(0xdeadc0de);
+    ret = SetDIBitsToDevice(ghdcDIB32,
+                            0, 0, 2, 2,
+                            0, 0, 0, 2,
+                            aulBits,
+                            pbmi,
+                            DIB_RGB_COLORS);
+    ok_dec(ret, 2);
+    ok_err(0xdeadc0de);
+    ok_dec(pbmi->bmiHeader.biSizeImage, 0);
+    ok_hex((*gpDIB32)[0][0], 0x11223344);
+    ok_hex((*gpDIB32)[1][1], 0xDDEEFF00);
+
+    VirtualFree(pbmi, 0, MEM_RELEASE);
+}
+
 START_TEST(SetDIBitsToDevice)
 {
     ok(GdiToolsInit(), "GdiToolsInit failed\n");
@@ -766,4 +806,5 @@ START_TEST(SetDIBitsToDevice)
 
     Test_SetDIBitsToDevice_Params();
     Test_SetDIBitsToDevice();
+    Test_SetDIBitsToDevice_ReadOnlyBmi();
 }
