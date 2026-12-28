@@ -140,6 +140,12 @@ E1000InitializeRxQueue(
         E1000_WRITE_REG(Adapter, E1000_REG_RDT, RxQueue->Count - 1);
         RxQueue->Tail = RxQueue->Count - 1;
 
+        if (Adapter->IsPCIe && !Adapter->IsPchLan)
+        {
+            /* 82574L: Descriptor granularity and immediate write-back (GRAN=1, WTHRESH=1) */
+            E1000_WRITE_REG(Adapter, E1000_REG_RXDCTL, E1000_RXDCTL_FULL_RX_DESC_WB);
+        }
+
         /* Configure RCTL - will be enabled later */
         RctlValue = E1000_RCTL_EN |             /* Enable receiver */
                     E1000_RCTL_BAM |            /* Accept broadcast */

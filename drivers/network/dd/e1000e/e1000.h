@@ -961,6 +961,13 @@ E1000RecognizeHardware(
     _In_ PE1000_ADAPTER Adapter
     );
 
+BOOLEAN
+E1000ReadEeprom(
+    _In_ PE1000_ADAPTER Adapter,
+    _In_ UCHAR Address,
+    _Out_ PUSHORT Result
+    );
+
 NDIS_STATUS
 E1000ResetHardware(
     _In_ PE1000_ADAPTER Adapter

@@ -200,6 +200,12 @@ E1000InitializeTxQueue(
         /* TX Head and Tail */
         E1000_WRITE_REG(Adapter, E1000_REG_TDH, 0);
         E1000_WRITE_REG(Adapter, E1000_REG_TDT, 0);
+
+        if (Adapter->IsPCIe && !Adapter->IsPchLan)
+        {
+            /* 82574L: Descriptor granularity and immediate write-back (GRAN=1, WTHRESH=1) */
+            E1000_WRITE_REG(Adapter, E1000_REG_TXDCTL, E1000_TXDCTL_FULL_TX_DESC_WB);
+        }
     }
 
     DPRINT("E1000: TX queue %u initialized: %u descriptors, %u bytes\n",

@@ -287,6 +287,12 @@ E1000RegisterInterrupt(
                     Ivar |= E1000_IVAR_TX_WB_ON_EITR;                                     /* Tx WB on EITR */
 
                     Adapter->Ivar = Ivar;
+                    if (!Adapter->IsIgc && !Adapter->IsPchLan)
+                    {
+                        ULONG CtrlExt = E1000_READ_REG(Adapter, E1000_REG_CTRL_EXT);
+                        CtrlExt |= E1000_CTRL_EXT_PBA_CLR | E1000_CTRL_EXT_DRV_LOAD;
+                        E1000_WRITE_REG(Adapter, E1000_REG_CTRL_EXT, CtrlExt);
+                    }
                     E1000_WRITE_REG(Adapter, E1000_REG_IVAR, Ivar);
 
                     DPRINT1("E1000: IVAR=0x%08x (single vector mode)\n", Ivar);
@@ -347,7 +353,8 @@ E1000ConfigureIvarRegisters(
     ULONG Ivar = 0;
     ULONG VectorCount;
 
-    if (!Adapter->IsPCIe || MessageInfo == NULL)
+    if (Adapter == NULL || Adapter->IoBase == NULL ||
+        !Adapter->IsPCIe || MessageInfo == NULL)
     {
         return;
     }
@@ -406,6 +413,14 @@ E1000ConfigureIvarRegisters(
         DPRINT("E1000: MSI-X single-vector mode: All causes -> Vector 0\n");
     }
 
+    /* Enable MSI-X PBA auto-clear on IMS write and mark driver loaded on 82574L */
+    if (!Adapter->IsIgc && !Adapter->IsPchLan)
+    {
+        ULONG CtrlExt = E1000_READ_REG(Adapter, E1000_REG_CTRL_EXT);
+        CtrlExt |= E1000_CTRL_EXT_PBA_CLR | E1000_CTRL_EXT_DRV_LOAD;
+        E1000_WRITE_REG(Adapter, E1000_REG_CTRL_EXT, CtrlExt);
+    }
+
     /* Write single IVAR register at 0xE4 */
     Adapter->Ivar = Ivar;
     E1000_WRITE_REG(Adapter, E1000_REG_IVAR, Ivar);
@@ -420,13 +435,19 @@ E1000RestoreInterruptConfiguration(
     _In_ PE1000_ADAPTER Adapter
     )
 {
-    if (Adapter->IoBase == NULL)
+    if (Adapter == NULL || Adapter->IoBase == NULL)
     {
         return;
     }
 
     if (Adapter->Ivar != 0)
     {
+        if (Adapter->IsPCIe && !Adapter->IsIgc && !Adapter->IsPchLan)
+        {
+            ULONG CtrlExt = E1000_READ_REG(Adapter, E1000_REG_CTRL_EXT);
+            CtrlExt |= E1000_CTRL_EXT_PBA_CLR | E1000_CTRL_EXT_DRV_LOAD;
+            E1000_WRITE_REG(Adapter, E1000_REG_CTRL_EXT, CtrlExt);
+        }
         E1000_WRITE_REG(Adapter, E1000_REG_IVAR, Adapter->Ivar);
     }
 
@@ -684,7 +705,7 @@ E1000DisableInterrupts(
     _In_ PE1000_ADAPTER Adapter
     )
 {
-    if (Adapter->IoBase == NULL)
+    if (Adapter == NULL || Adapter->IoBase == NULL)
     {
         return;
     }
@@ -718,66 +739,72 @@ E1000EnableInterrupts(
 {
     ULONG InterruptMask;
 
-    if (Adapter->IoBase == NULL)
+    if (Adapter == NULL || Adapter->IoBase == NULL)
     {
         return;
     }
 
-    /*
-     * Build interrupt mask for causes we care about:
-     *   - TXDW:   Transmit descriptor written back
-     *   - TXQE:   Transmit queue empty
-     *   - LSC:    Link status change
-     *   - RXDMT0: Receive descriptor minimum threshold
-     *   - RXO:    Receive overrun
-     *   - RXT0:   Receive timer (coalescing)
-     */
-    InterruptMask = E1000_IMS_TXDW |
-                    E1000_IMS_LSC |
-                    E1000_IMS_RXDMT0 |
-                    E1000_IMS_RXO |
-                    E1000_IMS_RXT0;
-
-    /* Store mask for later reference */
-    Adapter->InterruptMask = InterruptMask;
-
-    /* Enable interrupts */
-    E1000_WRITE_REG(Adapter, E1000_REG_IMS, InterruptMask);
-    if (Adapter->IsIgc)
-        E1000IgcEnableInterrupts(Adapter);
-
-    /*
-     * For 82574L (PCIe) with MSI or MSI-X, enable extended interrupts.
-     * The 82574L uses the Extended Interrupt Mask Set (EIMS) register
-     * in addition to the standard IMS register for MSI/MSI-X mode.
-     */
-    if (Adapter->IsPCIe &&
-        (Adapter->InterruptMode == E1000InterruptModeMsix ||
-         Adapter->InterruptMode == E1000InterruptModeMsi))
+    if (Adapter->IsPCIe && !Adapter->IsIgc && !Adapter->IsPchLan &&
+        Adapter->InterruptMode == E1000InterruptModeMsix)
     {
         ULONG Eims;
 
         /*
-         * Enable extended interrupt causes.
-         * For single-vector mode, all causes route to vector 0.
+         * 82574L MSI-X mode:
+         * EIAC (0x00DC) only auto-clears the extended queue/other bits (bits
+         * 24:20). Enabling legacy TXDW/RXT0/RXDMT0/RXO in IMS leaves those ICR
+         * bits un-cleared and causes an OTHER (Vector 2) interrupt storm.
+         * Enable only the MSI-X queue causes plus OTHER and LSC.
          */
         Eims = E1000_EIMS_RXQ0 | E1000_EIMS_TXQ0 | E1000_EIMS_OTHER;
-
-        if (Adapter->InterruptMode == E1000InterruptModeMsix &&
-            Adapter->RxQueueCount > 1)
+        if (Adapter->RxQueueCount > 1)
         {
-            Eims |= E1000_EIMS_RXQ1 | E1000_EIMS_TXQ1;
+            Eims |= E1000_EIMS_RXQ1;
+        }
+        if (Adapter->TxQueueCount > 1)
+        {
+            Eims |= E1000_EIMS_TXQ1;
         }
 
-        E1000_WRITE_REG(Adapter, E1000_REG_EIMS, Eims);
+        InterruptMask = Eims | E1000_IMS_LSC;
+        ASSERT((InterruptMask & (E1000_IMS_TXDW | E1000_IMS_RXDMT0 | E1000_IMS_RXO | E1000_IMS_RXT0)) == 0);
+        Adapter->InterruptMask = InterruptMask;
 
-        /*
-         * Configure Extended Interrupt Auto Clear (EIAC).
-         * This register controls automatic clearing of extended interrupt
-         * causes when ICR is read. For MSI-X mode, this allows the hardware
-         * to auto-clear the interrupt causes.
-         */
         E1000_WRITE_REG(Adapter, E1000_REG_EIAC, Eims);
+        E1000_WRITE_REG(Adapter, E1000_REG_IMS, InterruptMask);
+    }
+    else
+    {
+        /*
+         * Build interrupt mask for legacy / MSI / non-82574L causes:
+         *   - TXDW:   Transmit descriptor written back
+         *   - LSC:    Link status change
+         *   - RXDMT0: Receive descriptor minimum threshold
+         *   - RXO:    Receive overrun
+         *   - RXT0:   Receive timer (coalescing)
+         */
+        InterruptMask = E1000_IMS_TXDW |
+                        E1000_IMS_LSC |
+                        E1000_IMS_RXDMT0 |
+                        E1000_IMS_RXO |
+                        E1000_IMS_RXT0;
+
+        /* Store mask for later reference */
+        Adapter->InterruptMask = InterruptMask;
+
+        /* Enable interrupts */
+        E1000_WRITE_REG(Adapter, E1000_REG_IMS, InterruptMask);
+        if (Adapter->IsIgc)
+            E1000IgcEnableInterrupts(Adapter);
+
+        if (Adapter->IsPCIe && !Adapter->IsIgc && !Adapter->IsPchLan &&
+            Adapter->InterruptMode == E1000InterruptModeMsi)
+        {
+            ULONG Eims = E1000_EIMS_RXQ0 | E1000_EIMS_TXQ0 | E1000_EIMS_OTHER;
+
+            E1000_WRITE_REG(Adapter, E1000_REG_EIAC, Eims);
+            E1000_WRITE_REG(Adapter, E1000_REG_EIMS, Eims);
+        }
     }
 
     InterlockedOr(&Adapter->Flags, E1000_FLAG_INTERRUPT_ENABLED);

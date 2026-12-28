@@ -164,6 +164,26 @@ static BOOLEAN E1000ReadMdic(IN PE1000_ADAPTER Adapter, IN ULONG Address, USHORT
 #endif
 
 
+static
+VOID
+E1000DelayUs(
+    _In_ ULONG Microseconds)
+{
+    if (Microseconds >= 1000 && KeGetCurrentIrql() < DISPATCH_LEVEL)
+    {
+        NdisMSleep(Microseconds);
+        return;
+    }
+
+    while (Microseconds > 50)
+    {
+        NdisStallExecution(50);
+        Microseconds -= 50;
+    }
+    if (Microseconds > 0)
+        NdisStallExecution(Microseconds);
+}
+
 /*
  * E1000ReadEeprom - Read a word from EEPROM/NVM
  *
@@ -171,12 +191,22 @@ static BOOLEAN E1000ReadMdic(IN PE1000_ADAPTER Adapter, IN ULONG Address, USHORT
  *   - Legacy 8254x (PCI): DONE at bit 4, address shifted by 8
  *   - 82574L (PCIe):      DONE at bit 1, address shifted by 2
  */
-static BOOLEAN E1000ReadEeprom(IN PE1000_ADAPTER Adapter, IN UCHAR Address, USHORT *Result)
+BOOLEAN
+E1000ReadEeprom(
+    _In_ PE1000_ADAPTER Adapter,
+    _In_ UCHAR Address,
+    _Out_ PUSHORT Result)
 {
-    ULONG Value;
+    ULONG Value = 0;
     ULONG DoneBit;
     ULONG AddrShift;
     UINT n;
+
+    if (Result != NULL)
+        *Result = 0;
+
+    if (Adapter == NULL || Adapter->IoBase == NULL || Result == NULL)
+        return FALSE;
 
     /* Select the correct bit positions based on device type */
     if (Adapter->IsPCIe)
@@ -1161,7 +1191,7 @@ NTAPI
 NICSoftReset(
     IN PE1000_ADAPTER Adapter)
 {
-    ULONG Value, ResetAttempts;
+    ULONG Value, StatusValue, ResetAttempts, Poll;
     DPRINT("Called.\n");
 
     E1000_HW_DBG(("[HW] NICSoftReset: Beginning hardware reset sequence\n"));
@@ -1170,24 +1200,62 @@ NICSoftReset(
     E1000_HW_DBG(("[HW] Disabling interrupts and TX/RX\n"));
     NICDisableInterrupts(Adapter);
     E1000WriteUlong(Adapter, E1000_REG_RCTL, 0);
-    E1000WriteUlong(Adapter, E1000_REG_TCTL, 0);
+    E1000WriteUlong(Adapter, E1000_REG_TCTL, E1000_TCTL_PSP);
+    E1000ReadUlong(Adapter, E1000_REG_STATUS, &StatusValue);
+
+    if (Adapter->IsPCIe)
+    {
+        /* Quiesce PCIe master transactions before asserting CTRL.RST */
+        E1000ReadUlong(Adapter, E1000_REG_CTRL, &Value);
+        E1000WriteUlong(Adapter, E1000_REG_CTRL, Value | E1000_CTRL_GIO_MASTER_DIS);
+        E1000ReadUlong(Adapter, E1000_REG_STATUS, &StatusValue);
+
+        for (Poll = 0; Poll < E1000_GIO_MASTER_DISABLE_POLLS; Poll++)
+        {
+            E1000ReadUlong(Adapter, E1000_REG_STATUS, &StatusValue);
+            if (!(StatusValue & E1000_STATUS_GIO_MASTER_EN))
+                break;
+            E1000DelayUs(100);
+        }
+        if (Poll == E1000_GIO_MASTER_DISABLE_POLLS)
+        {
+            DPRINT1("E1000: GIO master disable timed out (STATUS=0x%08x)\n", StatusValue);
+        }
+    }
 
     E1000ReadUlong(Adapter, E1000_REG_CTRL, &Value);
     E1000_HW_DBG(("[HW] Current CTRL=0x%08x, issuing reset via I/O port\n", Value));
     /* Write this using IO port, some devices cannot ack this otherwise */
     E1000WriteIoUlong(Adapter, E1000_REG_CTRL, Value | E1000_CTRL_RST);
 
+    /* Allow hardware time to complete reset and initiate NVM reload */
+    E1000DelayUs(E1000_RESET_POST_DELAY_US);
 
-    for (ResetAttempts = 0; ResetAttempts < MAX_RESET_ATTEMPTS; ResetAttempts++)
+    for (ResetAttempts = 0; ResetAttempts < E1000_RESET_POLL_ATTEMPTS; ResetAttempts++)
     {
-        /* Wait 1us after reset (according to manual) */
-        NdisStallExecution(1);
         E1000ReadUlong(Adapter, E1000_REG_CTRL, &Value);
 
         if (!(Value & E1000_CTRL_RST))
         {
             DPRINT("Device is back (%u)\n", ResetAttempts);
             E1000_HW_DBG(("[HW] Reset complete after %u attempts\n", ResetAttempts + 1));
+
+            if (Adapter->IsPCIe)
+            {
+                ULONG Eecd = 0;
+
+                for (Poll = 0; Poll < E1000_AUTO_RD_POLL_ATTEMPTS; Poll++)
+                {
+                    E1000ReadUlong(Adapter, E1000_REG_EECD, &Eecd);
+                    if (Eecd & E1000_EECD_AUTO_RD)
+                        break;
+                    E1000DelayUs(1000);
+                }
+                if (!(Eecd & E1000_EECD_AUTO_RD))
+                {
+                    DPRINT1("E1000: EECD.AUTO_RD timed out (EECD=0x%08x)\n", Eecd);
+                }
+            }
 
             NICDisableInterrupts(Adapter);
             /* Clear out interrupts (the register is cleared upon read) */
@@ -1200,12 +1268,19 @@ NICSoftReset(
             E1000WriteUlong(Adapter, E1000_REG_CTRL, Value);
             E1000_HW_DBG(("[HW] Set CTRL=0x%08x (ASDE|SLU enabled, LRST|VME cleared)\n", Value));
 
+            for (Poll = 0; Poll < E1000_MTA_ENTRIES; Poll++)
+            {
+                E1000WriteUlong(Adapter, E1000_REG_MTA + (Poll * sizeof(ULONG)), 0);
+            }
+
             return NDIS_STATUS_SUCCESS;
         }
+
+        E1000DelayUs(1000);
     }
 
-    DPRINT1("Device did not recover\n");
-    E1000_HW_DBG(("[HW] FAILED: Reset timed out after %u attempts\n", MAX_RESET_ATTEMPTS));
+    DPRINT1("Device did not recover (CTRL=0x%08x)\n", Value);
+    E1000_HW_DBG(("[HW] FAILED: Reset timed out after %u attempts\n", E1000_RESET_POLL_ATTEMPTS));
     return NDIS_STATUS_FAILURE;
 }
 
@@ -2048,11 +2123,11 @@ E1000ResetHardware(
     _In_ PE1000_ADAPTER Adapter
     )
 {
-    ULONG Value, ResetAttempts;
+    ULONG Value, ResetAttempts, Poll;
 
     DPRINT1("E1000: E1000ResetHardware - Beginning hardware reset\n");
 
-    if (Adapter->IoBase == NULL)
+    if (Adapter == NULL || Adapter->IoBase == NULL)
     {
         DPRINT1("E1000: ResetHardware - IoBase not mapped\n");
         return NDIS_STATUS_HARD_ERRORS;
@@ -2068,23 +2143,67 @@ E1000ResetHardware(
 
     /* Disable RX and TX */
     E1000_WRITE_REG(Adapter, E1000_REG_RCTL, 0);
-    E1000_WRITE_REG(Adapter, E1000_REG_TCTL, 0);
+    E1000_WRITE_REG(Adapter, E1000_REG_TCTL, E1000_TCTL_PSP);
+    E1000_READ_REG(Adapter, E1000_REG_STATUS);
+
+    if (Adapter->IsPCIe)
+    {
+        ULONG StatusValue = 0;
+
+        /* Quiesce PCIe master transactions before asserting CTRL.RST */
+        Value = E1000_READ_REG(Adapter, E1000_REG_CTRL);
+        E1000_WRITE_REG(Adapter, E1000_REG_CTRL, Value | E1000_CTRL_GIO_MASTER_DIS);
+        E1000_READ_REG(Adapter, E1000_REG_STATUS);
+
+        for (Poll = 0; Poll < E1000_GIO_MASTER_DISABLE_POLLS; Poll++)
+        {
+            StatusValue = E1000_READ_REG(Adapter, E1000_REG_STATUS);
+            if (!(StatusValue & E1000_STATUS_GIO_MASTER_EN))
+                break;
+            E1000DelayUs(100);
+        }
+        if (Poll == E1000_GIO_MASTER_DISABLE_POLLS)
+        {
+            DPRINT1("E1000: GIO master disable timed out (STATUS=0x%08x)\n", StatusValue);
+        }
+    }
 
     /* Issue software reset */
     Value = E1000_READ_REG(Adapter, E1000_REG_CTRL);
     E1000_WRITE_REG(Adapter, E1000_REG_CTRL, Value | E1000_CTRL_RST);
 
-    /* Wait for reset to complete */
-    for (ResetAttempts = 0; ResetAttempts < MAX_RESET_ATTEMPTS; ResetAttempts++)
+    /* Allow real hardware (e.g. 82574L) time to reset before polling CTRL.RST */
+    E1000DelayUs(E1000_RESET_POST_DELAY_US);
+
+    /* Wait for reset to complete (up to 100 ms) */
+    for (ResetAttempts = 0; ResetAttempts < E1000_RESET_POLL_ATTEMPTS; ResetAttempts++)
     {
-        NdisStallExecution(1);
         Value = E1000_READ_REG(Adapter, E1000_REG_CTRL);
 
         if (!(Value & E1000_CTRL_RST))
         {
-            DPRINT1("E1000: Reset complete after %u attempts\n", ResetAttempts + 1);
+            DPRINT1("E1000: Reset complete after %u polls\n", ResetAttempts + 1);
 
-            /* Clear pending interrupts */
+            if (Adapter->IsPCIe)
+            {
+                ULONG Eecd = 0;
+
+                /* Wait up to 50 ms for NVM auto-read (RAL/RAH, PCIe init) to finish */
+                for (Poll = 0; Poll < E1000_AUTO_RD_POLL_ATTEMPTS; Poll++)
+                {
+                    Eecd = E1000_READ_REG(Adapter, E1000_REG_EECD);
+                    if (Eecd & E1000_EECD_AUTO_RD)
+                        break;
+                    E1000DelayUs(1000);
+                }
+                if (!(Eecd & E1000_EECD_AUTO_RD))
+                {
+                    DPRINT1("E1000: Warning - EECD.AUTO_RD timed out (EECD=0x%08x)\n", Eecd);
+                }
+            }
+
+            /* Re-mask interrupts and clear any pending causes */
+            E1000_WRITE_REG(Adapter, E1000_REG_IMC, 0xFFFFFFFF);
             Value = E1000_READ_REG(Adapter, E1000_REG_ICR);
 
             /* Configure control register */
@@ -2093,15 +2212,31 @@ E1000ResetHardware(
             Value |= (E1000_CTRL_ASDE | E1000_CTRL_SLU);
             E1000_WRITE_REG(Adapter, E1000_REG_CTRL, Value);
 
+            /* Clear Multicast Table Array */
+            for (Poll = 0; Poll < E1000_MTA_ENTRIES; Poll++)
+            {
+                E1000_WRITE_REG_ARRAY(Adapter, E1000_REG_MTA, Poll, 0);
+            }
+
+            if (Adapter->IsPCIe)
+            {
+                ULONG CtrlExt = E1000_READ_REG(Adapter, E1000_REG_CTRL_EXT);
+                CtrlExt |= E1000_CTRL_EXT_DRV_LOAD;
+                E1000_WRITE_REG(Adapter, E1000_REG_CTRL_EXT, CtrlExt);
+            }
+
             /* Initialize power state */
             Adapter->CurrentPowerState = E1000PowerStateD0;
             Adapter->NdisPowerState = NdisDeviceStateD0;
 
             return NDIS_STATUS_SUCCESS;
         }
+
+        E1000DelayUs(1000);
     }
 
-    DPRINT1("E1000: Reset timed out after %u attempts\n", MAX_RESET_ATTEMPTS);
+    DPRINT1("E1000: Reset timed out after %u polls (CTRL=0x%08x)\n",
+            E1000_RESET_POLL_ATTEMPTS, Value);
     return NDIS_STATUS_HARD_ERRORS;
 }
 
@@ -2145,6 +2280,8 @@ E1000RestartQueues(
     E1000_WRITE_REG(Adapter, E1000_REG_RDLEN, RxQueue->Count * sizeof(E1000_RECEIVE_DESCRIPTOR));
     E1000_WRITE_REG(Adapter, E1000_REG_RDH, RxQueue->Head);
     E1000_WRITE_REG(Adapter, E1000_REG_RDT, RxQueue->Tail);
+    if (Adapter->IsPCIe && !Adapter->IsPchLan)
+        E1000_WRITE_REG(Adapter, E1000_REG_RXDCTL, E1000_RXDCTL_FULL_RX_DESC_WB);
     RxQueue->CleanedCount = 0;
     NdisReleaseSpinLock(&RxQueue->Lock);
 
@@ -2156,6 +2293,8 @@ E1000RestartQueues(
     E1000_WRITE_REG(Adapter, E1000_REG_TDLEN, TxQueue->Count * sizeof(E1000_TRANSMIT_DESCRIPTOR));
     E1000_WRITE_REG(Adapter, E1000_REG_TDH, TxQueue->Head);
     E1000_WRITE_REG(Adapter, E1000_REG_TDT, TxQueue->Tail);
+    if (Adapter->IsPCIe && !Adapter->IsPchLan)
+        E1000_WRITE_REG(Adapter, E1000_REG_TXDCTL, E1000_TXDCTL_FULL_TX_DESC_WB);
     NdisReleaseSpinLock(&TxQueue->Lock);
 }
 

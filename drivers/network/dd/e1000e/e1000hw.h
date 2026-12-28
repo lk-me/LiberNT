@@ -13,7 +13,12 @@
 
 #define HW_VENDOR_INTEL     0x8086
 
-#define MAX_RESET_ATTEMPTS  10
+#define MAX_RESET_ATTEMPTS              100
+#define E1000_GIO_MASTER_DISABLE_POLLS  100     /* 100 * 100 us = 10 ms */
+#define E1000_RESET_POST_DELAY_US       10000   /* 10 ms settle after CTRL.RST */
+#define E1000_RESET_POLL_ATTEMPTS       100     /* 100 * 1000 us = 100 ms */
+#define E1000_AUTO_RD_POLL_ATTEMPTS     50      /* 50 * 1000 us = 50 ms */
+#define E1000_MTA_ENTRIES               128
 
 #define MAX_PHY_REG_ADDRESS         0x1F
 #define MAX_PHY_READ_ATTEMPTS       1800
@@ -294,6 +299,7 @@ C_ASSERT(FIELD_OFFSET(E1000_ADV_TRANSMIT_DESCRIPTOR, OffloadStatus) == FIELD_OFF
 #define E1000_REG_RDH               0x2810      /* Receive Descriptor Head, R/W */
 #define E1000_REG_RDT               0x2818      /* Receive Descriptor Tail, R/W */
 #define E1000_REG_RDTR              0x2820      /* Receive Delay Timer, R/W */
+#define E1000_REG_RXDCTL            0x2828      /* Receive Descriptor Control, R/W */
 #define E1000_REG_RADV              0x282C      /* Receive Absolute Delay Timer, R/W */
 #define E1000_REG_RSRPD             0x2C00      /* Receive Small Packet Detect */
 
@@ -500,6 +506,11 @@ C_ASSERT(FIELD_OFFSET(E1000_ADV_TRANSMIT_DESCRIPTOR, OffloadStatus) == FIELD_OFF
 #define E1000_STATUS_GIO_MASTER_EN  (1 << 19)   /* GIO Master Enable Status */
 
 
+/* E1000_REG_CTRL_EXT */
+#define E1000_CTRL_EXT_DRV_LOAD     (1U << 28)  /* Driver Loaded */
+#define E1000_CTRL_EXT_PBA_CLR      (1U << 31)  /* Clear MSI-X PBA on IMS write */
+
+
 /* E1000_REG_EERD - Note: Bit positions vary between chip generations */
 /* Legacy 8254x (PCI) format */
 #define E1000_EERD_START            (1 << 0)    /* Start Read*/
@@ -660,6 +671,11 @@ C_ASSERT(FIELD_OFFSET(E1000_ADV_TRANSMIT_DESCRIPTOR, OffloadStatus) == FIELD_OFF
 /* Note: 82574L uses legacy TX descriptors with checksum fields */
 
 
+/* E1000_REG_RXDCTL - Receive Descriptor Control */
+#define E1000_RXDCTL_WTHRESH_SHIFT  16          /* Write Back Threshold */
+#define E1000_RXDCTL_GRAN           (1U << 24)  /* Descriptor Granularity */
+#define E1000_RXDCTL_FULL_RX_DESC_WB (E1000_RXDCTL_GRAN | (1U << E1000_RXDCTL_WTHRESH_SHIFT))
+
 /* E1000_REG_TXDCTL - Transmit Descriptor Control */
 #define E1000_TXDCTL_PTHRESH_SHIFT  0           /* Prefetch Threshold */
 #define E1000_TXDCTL_PTHRESH_MASK   0x3F
@@ -667,9 +683,13 @@ C_ASSERT(FIELD_OFFSET(E1000_ADV_TRANSMIT_DESCRIPTOR, OffloadStatus) == FIELD_OFF
 #define E1000_TXDCTL_HTHRESH_MASK   (0x3F << 8)
 #define E1000_TXDCTL_WTHRESH_SHIFT  16          /* Write Back Threshold */
 #define E1000_TXDCTL_WTHRESH_MASK   (0x3F << 16)
-#define E1000_TXDCTL_GRAN           (1 << 24)   /* Descriptor Granularity */
+#define E1000_TXDCTL_GRAN           (1U << 24)  /* Descriptor Granularity */
+#define E1000_TXDCTL_FULL_TX_DESC_WB (E1000_TXDCTL_GRAN | (1U << E1000_TXDCTL_WTHRESH_SHIFT))
 #define E1000_TXDCTL_LWTHRESH_SHIFT 25          /* Low Threshold */
 #define E1000_TXDCTL_LWTHRESH_MASK  (0x7F << 25)
+
+C_ASSERT(E1000_RXDCTL_FULL_RX_DESC_WB == 0x01010000U);
+C_ASSERT(E1000_TXDCTL_FULL_TX_DESC_WB == 0x01010000U);
 
 
 /* E1000_REG_RAH */

@@ -51,6 +51,11 @@ E1000MapHardwareResources(
     _In_ PNDIS_RESOURCE_LIST ResourceList
     );
 
+static VOID
+E1000EnablePciBusMaster(
+    _In_ PE1000_ADAPTER Adapter
+    );
+
 
 /* ============================================================================
  * DriverEntry - Main driver entry point
@@ -281,6 +286,9 @@ E1000MiniportInitializeEx(
     DPRINT1("E1000: Found Intel E1000 device (0x%04x:0x%04x), IsPCIe=%d\n",
              Adapter->VendorId, Adapter->DeviceId, Adapter->IsPCIe);
 
+    /* Ensure PCI memory decode and bus master DMA are enabled (including INTx fallback) */
+    E1000EnablePciBusMaster(Adapter);
+
     /* Allocate adapter hardware resources (descriptor rings, buffers) */
     Status = E1000AllocateAdapterResources(Adapter);
     if (Status != NDIS_STATUS_SUCCESS)
@@ -405,6 +413,11 @@ Cleanup:
         if (Adapter->IsIgc)
             E1000IgcHalt(Adapter);
         E1000FreeAdapterResources(Adapter);
+        if (Adapter->BusInterfaceValid && Adapter->BusInterface.InterfaceDereference != NULL)
+        {
+            Adapter->BusInterface.InterfaceDereference(Adapter->BusInterface.Context);
+            Adapter->BusInterfaceValid = FALSE;
+        }
         NdisFreeSpinLock(&Adapter->SendLock);
         NdisFreeSpinLock(&Adapter->ResetLock);
         NdisFreeMemory(Adapter, sizeof(E1000_ADAPTER), 0);
@@ -871,6 +884,74 @@ E1000ReadPciConfig(
     return HalGetBusDataByOffset(PCIConfiguration, 0, 0, Buffer, Offset, Length);
 }
 
+static ULONG
+E1000WritePciConfig(
+    _In_ PE1000_ADAPTER Adapter,
+    _In_ ULONG Offset,
+    _In_reads_bytes_(Length) PVOID Buffer,
+    _In_ ULONG Length
+    )
+{
+    if (Adapter != NULL &&
+        Adapter->BusInterfaceValid &&
+        Adapter->BusInterface.SetBusData != NULL)
+    {
+        return Adapter->BusInterface.SetBusData(
+                    Adapter->BusInterface.Context,
+                    PCI_WHICHSPACE_CONFIG,
+                    Buffer,
+                    Offset,
+                    Length);
+    }
+
+    DPRINT1("E1000: Warning - Cannot write PCI config without BUS_INTERFACE_STANDARD\n");
+    return 0;
+}
+
+static VOID
+E1000EnablePciBusMaster(
+    _In_ PE1000_ADAPTER Adapter
+    )
+{
+    USHORT Command = 0;
+    USHORT Desired;
+
+    if (Adapter == NULL ||
+        !Adapter->BusInterfaceValid ||
+        Adapter->BusInterface.GetBusData == NULL ||
+        Adapter->BusInterface.SetBusData == NULL)
+    {
+        return;
+    }
+
+    if (E1000ReadPciConfig(Adapter,
+                           FIELD_OFFSET(PCI_COMMON_CONFIG, Command),
+                           &Command,
+                           sizeof(Command)) != sizeof(Command))
+    {
+        DPRINT1("E1000: Warning - Failed to read PCI Command register\n");
+        return;
+    }
+
+    Desired = Command | PCI_ENABLE_MEMORY_SPACE | PCI_ENABLE_BUS_MASTER;
+    if (Desired != Command)
+    {
+        ULONG Written = E1000WritePciConfig(Adapter,
+                                            FIELD_OFFSET(PCI_COMMON_CONFIG, Command),
+                                            &Desired,
+                                            sizeof(Desired));
+        if (Written != sizeof(Desired))
+        {
+            DPRINT1("E1000: Warning - Failed to update PCI Command 0x%04x -> 0x%04x (wrote %u bytes)\n",
+                    Command, Desired, Written);
+        }
+        else
+        {
+            DPRINT1("E1000: PCI Command 0x%04x -> 0x%04x\n", Command, Desired);
+        }
+    }
+}
+
 
 /* ============================================================================
  * E1000MapHardwareResources - Map PCI resources for the adapter
@@ -1268,38 +1349,114 @@ E1000FreeAdapterResources(
 
 
 /* ============================================================================
- * E1000ReadMacAddress - Read MAC address from EEPROM
+ * E1000ReadMacAddress - Read MAC address from RAL0/RAH0 with EEPROM fallback
  * ============================================================================ */
+
+static BOOLEAN
+E1000IsValidMacAddress(
+    _In_reads_(ETH_LENGTH_OF_ADDRESS) const UCHAR *Address
+    )
+{
+    UCHAR Or = 0;
+    UCHAR And = 0xFF;
+    ULONG i;
+
+    for (i = 0; i < ETH_LENGTH_OF_ADDRESS; i++)
+    {
+        Or |= Address[i];
+        And &= Address[i];
+    }
+
+    return (Or != 0) && (And != 0xFF) && !(Address[0] & 1);
+}
 
 NDIS_STATUS
 E1000ReadMacAddress(
     _In_ PE1000_ADAPTER Adapter
     )
 {
+    UCHAR Mac[ETH_LENGTH_OF_ADDRESS];
     ULONG RalLow, RalHigh;
+    BOOLEAN ValidFromRal;
+
+    if (Adapter == NULL)
+    {
+        return NDIS_STATUS_INVALID_PARAMETER;
+    }
+
+    NdisZeroMemory(Adapter->PermanentMacAddress, ETH_LENGTH_OF_ADDRESS);
+
+    if (Adapter->IoBase == NULL)
+    {
+        return NDIS_STATUS_HARD_ERRORS;
+    }
 
     /*
      * Read MAC address from RAL/RAH registers.
-     * The hardware loads these from EEPROM during reset.
+     * The hardware normally loads these from EEPROM during reset.
      */
     RalLow = E1000_READ_REG(Adapter, E1000_REG_RAL0);
     RalHigh = E1000_READ_REG(Adapter, E1000_REG_RAH0);
 
-    Adapter->PermanentMacAddress[0] = (UCHAR)(RalLow & 0xFF);
-    Adapter->PermanentMacAddress[1] = (UCHAR)((RalLow >> 8) & 0xFF);
-    Adapter->PermanentMacAddress[2] = (UCHAR)((RalLow >> 16) & 0xFF);
-    Adapter->PermanentMacAddress[3] = (UCHAR)((RalLow >> 24) & 0xFF);
-    Adapter->PermanentMacAddress[4] = (UCHAR)(RalHigh & 0xFF);
-    Adapter->PermanentMacAddress[5] = (UCHAR)((RalHigh >> 8) & 0xFF);
+    Mac[0] = (UCHAR)(RalLow & 0xFF);
+    Mac[1] = (UCHAR)((RalLow >> 8) & 0xFF);
+    Mac[2] = (UCHAR)((RalLow >> 16) & 0xFF);
+    Mac[3] = (UCHAR)((RalLow >> 24) & 0xFF);
+    Mac[4] = (UCHAR)(RalHigh & 0xFF);
+    Mac[5] = (UCHAR)((RalHigh >> 8) & 0xFF);
 
-    /* Validate MAC address */
-    if ((RalLow == 0 && RalHigh == 0) ||
-        (RalLow == 0xFFFFFFFF && RalHigh == 0xFFFFFFFF))
+    ValidFromRal = E1000IsValidMacAddress(Mac);
+
+    if (!ValidFromRal && !Adapter->IsPchLan && !Adapter->IsIgc)
     {
-        DPRINT1("E1000: Invalid MAC address in RAL/RAH registers\n");
+        USHORT Words[3] = { 0, 0, 0 };
+        ULONG WordIndex;
+        BOOLEAN EepromOk = TRUE;
+
+        DPRINT1("E1000: RAL0/RAH0 MAC invalid (RAL=0x%08x RAH=0x%08x), falling back to EEPROM\n",
+                RalLow, RalHigh);
+
+        for (WordIndex = 0; WordIndex < 3; WordIndex++)
+        {
+            if (!E1000ReadEeprom(Adapter, (UCHAR)WordIndex, &Words[WordIndex]))
+            {
+                EepromOk = FALSE;
+                break;
+            }
+            Mac[WordIndex * 2] = (UCHAR)(Words[WordIndex] & 0xFF);
+            Mac[WordIndex * 2 + 1] = (UCHAR)((Words[WordIndex] >> 8) & 0xFF);
+        }
+
+        if (!EepromOk || !E1000IsValidMacAddress(Mac))
+        {
+            DPRINT1("E1000: Invalid MAC address in RAL/RAH and EEPROM\n");
+            return NDIS_STATUS_FAILURE;
+        }
+    }
+    else if (!ValidFromRal)
+    {
+        DPRINT1("E1000: Invalid MAC address in RAL/RAH registers (RAL=0x%08x RAH=0x%08x)\n",
+                RalLow, RalHigh);
         return NDIS_STATUS_FAILURE;
     }
 
+    NdisMoveMemory(Adapter->PermanentMacAddress, Mac, ETH_LENGTH_OF_ADDRESS);
+
+    /* Ensure RAL0/RAH0 holds the active MAC with Address Valid set */
+    if (!ValidFromRal || !(RalHigh & E1000_RAH_AV))
+    {
+        RalLow = ((ULONG)Mac[0]) |
+                 ((ULONG)Mac[1] << 8) |
+                 ((ULONG)Mac[2] << 16) |
+                 ((ULONG)Mac[3] << 24);
+        RalHigh = ((ULONG)Mac[4]) |
+                  ((ULONG)Mac[5] << 8) |
+                  E1000_RAH_AV;
+        E1000_WRITE_REG(Adapter, E1000_REG_RAL0, RalLow);
+        E1000_WRITE_REG(Adapter, E1000_REG_RAH0, RalHigh);
+    }
+
+    ASSERT(E1000IsValidMacAddress(Adapter->PermanentMacAddress));
     return NDIS_STATUS_SUCCESS;
 }
 
