@@ -16,6 +16,15 @@
 
 #define DWM_READBACK_MAX_DEVICES 8
 #define DWM_READBACK_MAX_DIMENSION 16384u
+#define DWM_READBACK_IDLE_FRAMES 64u
+
+static inline BOOL
+DwmReadbackSurfaceStale(ULONG CurrentFrame, ULONG LastSeenFrame, ULONG MaxIdleFrames)
+{
+    if (MaxIdleFrames == 0)
+        return FALSE;
+    return (ULONG)(CurrentFrame - LastSeenFrame) >= MaxIdleFrames;
+}
 
 typedef HRESULT (WINAPI *CreateFactoryProc)(REFIID, void **);
 typedef HRESULT (WINAPI *CreateDeviceProc)(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT,
@@ -41,10 +50,12 @@ struct ReadbackSurface
     ULONG Width;
     ULONG Height;
     ULONG Format;
+    ULONG LastSeenFrame;
 };
 
 static ReadbackDevice g_ReadbackDevices[DWM_READBACK_MAX_DEVICES];
 static ReadbackSurface g_ReadbackSurfaces[DWM_MAX_WINDOWS];
+static ULONG g_ReadbackFrame;
 static HMODULE g_ReadbackRuntime;
 static HMODULE g_ReadbackDxgi;
 
@@ -247,6 +258,7 @@ DwmDxReadbackSurface(const DWM_WIN *Window, ULONG *Pitch)
             return NULL;
         Surface->UpdateId = Window->DxUpdateId;
     }
+    Surface->LastSeenFrame = g_ReadbackFrame;
     *Pitch = Surface->Width * sizeof(ULONG);
     return Surface->Pixels;
 }
@@ -263,8 +275,24 @@ DwmDxReadbackCurrent(const DWM_WIN *Window)
 }
 
 extern "C" void
+DwmDxReadbackSweep(ULONG CurrentFrame)
+{
+    g_ReadbackFrame = CurrentFrame;
+    for (ULONG Index = 0; Index < DWM_MAX_WINDOWS; ++Index)
+    {
+        ReadbackSurface *Surface = &g_ReadbackSurfaces[Index];
+        if ((Surface->Opened != NULL || Surface->Staging != NULL || Surface->Pixels != NULL) &&
+            DwmReadbackSurfaceStale(CurrentFrame, Surface->LastSeenFrame, DWM_READBACK_IDLE_FRAMES))
+        {
+            ResetReadbackSurface(Surface);
+        }
+    }
+}
+
+extern "C" void
 DwmDxReadbackCleanup(void)
 {
+    g_ReadbackFrame = 0;
     for (ULONG Index = 0; Index < DWM_MAX_WINDOWS; ++Index)
         ResetReadbackSurface(&g_ReadbackSurfaces[Index]);
     for (ULONG Index = 0; Index < DWM_READBACK_MAX_DEVICES; ++Index)

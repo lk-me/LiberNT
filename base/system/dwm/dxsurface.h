@@ -19,6 +19,7 @@ const BYTE *DwmDxGetSurfacePixels(const DWM_WIN *Window, ULONG *Pitch);
 BOOL DwmDxSurfaceReadBack(const DWM_WIN *Window);
 const BYTE *DwmDxReadbackSurface(const DWM_WIN *Window, ULONG *Pitch);
 BOOL DwmDxReadbackCurrent(const DWM_WIN *Window);
+void DwmDxReadbackSweep(ULONG CurrentFrame);
 void DwmDxReadbackCleanup(void);
 const BYTE *DwmDxGetRedirectionSnapshot(const DWM_WIN *Window);
 BOOL DwmDxGetShareAdapter(ULONG GlobalShare, LUID *AdapterLuid);

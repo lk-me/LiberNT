@@ -907,6 +907,7 @@ DwmDxSweepSurfaces(const DWM_WIN *Windows, ULONG Count)
         if (!Present)
             DwmDxDropView(View);
     }
+    DwmDxReadbackSweep(g_CurrentFrame);
 }
 
 void
