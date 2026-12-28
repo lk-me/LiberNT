@@ -394,8 +394,21 @@ UserEnumDisplayDevices(
         EngpUpdateMonitorDevices(pGraphicsDevice);
         if (!EngpReferenceMonitorDevice(pGraphicsDevice, iDevNum, &Monitor))
         {
-            TRACE("No monitor #%u for '%wZ'\n", iDevNum + 1, pustrDevice);
-            return STATUS_UNSUCCESSFUL;
+            if (iDevNum == 0 &&
+                (pGraphicsDevice->StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP))
+            {
+                /* Headless desktop adapter with no physical monitor PDO:
+                 * expose one synthetic active monitor on DISPLAY1\Monitor0
+                 * so applications calling EnumDisplayDevicesW(szDevice, 0, ...)
+                 * discover the attached desktop instead of falling back to 0x0. */
+                Monitor.pdo = NULL;
+                Monitor.flag = DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_ATTACHED;
+            }
+            else
+            {
+                TRACE("No monitor #%u for '%wZ'\n", iDevNum + 1, pustrDevice);
+                return STATUS_UNSUCCESSFUL;
+            }
         }
         pdo = Monitor.pdo;
     }
@@ -446,12 +459,31 @@ UserEnumDisplayDevices(
                 pdispdev->DeviceString[0] = UNICODE_NULL;
             UserMonitorDeviceKey(pdo, pdispdev->DeviceKey, ARRAYSIZE(pdispdev->DeviceKey));
         }
+        else
+        {
+            RtlStringCbCopyW(pdispdev->DeviceString, sizeof(pdispdev->DeviceString),
+                             L"Generic Non-PnP Monitor");
+            pdispdev->DeviceKey[0] = UNICODE_NULL;
+        }
         pdispdev->StateFlags = Monitor.flag;
     }
     pdispdev->DeviceID[0] = UNICODE_NULL;
 
     /* Fill in DeviceID */
-    if (pdo != NULL && pustrDevice && (dwFlags & EDD_GET_DEVICE_INTERFACE_NAME))
+    if (pdo == NULL && pustrDevice)
+    {
+        if (dwFlags & EDD_GET_DEVICE_INTERFACE_NAME)
+        {
+            RtlStringCbCopyW(pdispdev->DeviceID, sizeof(pdispdev->DeviceID),
+                             L"\\\\?\\DISPLAY#Default_Monitor#0000#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}");
+        }
+        else
+        {
+            RtlStringCbCopyW(pdispdev->DeviceID, sizeof(pdispdev->DeviceID),
+                             L"MONITOR\\Default_Monitor\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\0000");
+        }
+    }
+    else if (pdo != NULL && pustrDevice && (dwFlags & EDD_GET_DEVICE_INTERFACE_NAME))
     {
         UserMonitorInterfaceName(pdo, pdispdev->DeviceID, ARRAYSIZE(pdispdev->DeviceID));
     }
