@@ -11,3 +11,4 @@ target_include_directories(pci_pdo_power_restart PRIVATE
     ${REACTOS_HOST_SOURCE_ROOT}/drivers/bus/pci)
 target_compile_options(pci_pdo_power_restart PRIVATE -fms-extensions -fshort-wchar -fgnu89-inline -w)
 add_test(NAME pci.pdo_power_restart COMMAND pci_pdo_power_restart)
+host_c_test(NAME pci.msi_window SOURCE t_msi_window.c COMPONENT pci)
