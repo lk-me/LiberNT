@@ -95,3 +95,9 @@ if(GIT_FOUND)
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/version_from_tag.cmake
         WORKING_DIRECTORY ${REACTOS_HOST_SOURCE_ROOT})
 endif()
+
+add_test(NAME buildsys.xdk_dependent_volume_union
+    COMMAND ${CMAKE_COMMAND} -DIOTYPES=${REACTOS_HOST_SOURCE_ROOT}/sdk/include/xdk/iotypes.h
+            -DCC=${CMAKE_C_COMPILER} -DCOMPILER_ID=${CMAKE_C_COMPILER_ID}
+            -DWORK=${CMAKE_CURRENT_BINARY_DIR}/xdk-dependent-volume-union
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/xdk_dependent_volume_union.cmake)
